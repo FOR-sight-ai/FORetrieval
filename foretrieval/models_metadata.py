@@ -195,7 +195,7 @@ def make_metadata_models(
 
 
 # ---------------------------------------------------------------------------
-# "extra_fields" specs (llm / script driven)
+# "extra_fields" specs (LLM-extracted, declared) + global / local scripts
 # ---------------------------------------------------------------------------
 def _extra_python_type(spec: ExtraFieldSpec) -> Any:
     """Python type of an extra-field spec (handles choice / allow_multiple)."""
@@ -235,11 +235,18 @@ def _default_value(spec: ExtraFieldSpec) -> Any:
 
 
 def validate_extra_fields(extra_fields: Dict[str, ExtraFieldSpec]) -> None:
+    """Check the declared (LLM-extracted) fields.
+
+    Script-generated fields are *not* declared here: they come from
+    ``global_script`` / ``local_script`` and are appended as they are returned.
+    """
     for name, spec in extra_fields.items():
-        method = spec.get("method")
-        if method not in {"llm", "script"}:
+        method = spec.get("method", "llm")
+        if method != "llm":
             raise ValueError(
-                f"Extra field {name!r}: 'method' must be 'llm' or 'script', got {method!r}"
+                f"Extra field {name!r}: only method='llm' fields are declared in "
+                f"extra_fields (got {method!r}). Script-generated fields need no "
+                "declaration: return them from global_script / local_script."
             )
         _extra_python_type(spec)  # raises on unknown type
 
@@ -268,8 +275,38 @@ def _accepts_kwarg(fn: Callable, name: str) -> bool:
     return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
-def _call_script(script: Callable, path: Path, md: Dict[str, Any]) -> Dict[str, Any]:
-    """Call ``script(path)`` or ``script(path, metadata)`` depending on its arity."""
+# ---------------------------------------------------------------------------
+# Scripts
+# ---------------------------------------------------------------------------
+def _clean_script_dict(res: Any, origin: str) -> Dict[str, Any]:
+    """Return ``res`` if it is a dict with str keys; otherwise warn and drop."""
+    if res is None:
+        return {}
+    if not isinstance(res, dict):
+        warnings.warn(
+            f"{origin} returned {type(res).__name__} instead of a dict: ignored.",
+            stacklevel=3,
+        )
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in res.items():
+        if isinstance(k, str) and k:
+            out[k] = v
+        else:
+            warnings.warn(
+                f"{origin}: ignoring metadata key {k!r} (must be a non-empty str).",
+                stacklevel=3,
+            )
+    return out
+
+
+def _call_local_script(script: Callable, path: Path, md: Dict[str, Any]) -> Dict[str, Any]:
+    """Run a local script: ``script(path)`` or ``script(path, metadata)``.
+
+    A failing script (exception) or a wrong return format only skips the
+    scripted metadata of that file (with a warning); it does not abort the
+    whole indexation.
+    """
     try:
         params = [
             p
@@ -279,12 +316,83 @@ def _call_script(script: Callable, path: Path, md: Dict[str, Any]) -> Dict[str, 
         takes_md = len(params) >= 2
     except (TypeError, ValueError):
         takes_md = False
-    res = script(path, dict(md)) if takes_md else script(path)
-    if res is None:
+    try:
+        res = script(path, dict(md)) if takes_md else script(path)
+    except Exception as e:  # noqa: BLE001
+        warnings.warn(f"local_script failed on {path}: {e!r}", stacklevel=3)
         return {}
-    if not isinstance(res, dict):
-        raise TypeError(f"script must return a dict, got {type(res).__name__}")
-    return res
+    return _clean_script_dict(res, f"local_script({path.name})")
+
+
+def _normalize_global_result(
+    res: Any, input_dir: Path
+) -> List[Tuple[Path, Dict[str, Any]]]:
+    """Normalise the global script's output to ``[(resolved_root, metadata), ...]``.
+
+    Accepted shapes::
+
+        [{"root": "2024/affaire_12", "metadata": {"Client": "X", ...}}, ...]
+        {"2024/affaire_12": {"Client": "X", ...}, ...}      # root -> metadata
+        {"root": "2024/affaire_12", "metadata": {...}}      # a single set
+
+    ``root`` may be absolute or relative to ``input_dir`` (``"."`` / ``""`` =
+    ``input_dir`` itself).  Malformed entries are skipped with a warning.
+    """
+    if res is None:
+        return []
+
+    entries: List[Tuple[Any, Any]] = []
+    if isinstance(res, dict):
+        if "root" in res and isinstance(res.get("metadata"), dict):
+            entries.append((res["root"], res["metadata"]))
+        else:
+            entries.extend(res.items())
+    elif isinstance(res, (list, tuple)):
+        for item in res:
+            if isinstance(item, dict) and "root" in item and isinstance(item.get("metadata"), dict):
+                entries.append((item["root"], item["metadata"]))
+            else:
+                warnings.warn(
+                    f"global_script: ignoring malformed entry {item!r} "
+                    "(expected {'root': ..., 'metadata': {...}}).",
+                    stacklevel=3,
+                )
+    else:
+        warnings.warn(
+            f"global_script returned {type(res).__name__}: ignored "
+            "(expected a list of {'root', 'metadata'} or a {root: metadata} dict).",
+            stacklevel=3,
+        )
+        return []
+
+    base = input_dir.resolve()
+    out: List[Tuple[Path, Dict[str, Any]]] = []
+    for root, md in entries:
+        if not isinstance(root, (str, Path)) or not isinstance(md, dict):
+            warnings.warn(
+                f"global_script: ignoring entry root={root!r} (bad root or metadata).",
+                stacklevel=3,
+            )
+            continue
+        r = Path(root)
+        r = (r if r.is_absolute() else base / r).resolve()
+        md = _clean_script_dict(md, f"global_script(root={root})")
+        if md:
+            out.append((r, md))
+    return out
+
+
+def _global_metadata_for(
+    path: Path, global_sets: List[Tuple[Path, Dict[str, Any]]]
+) -> Dict[str, Any]:
+    """Merge the global sets whose root contains ``path`` (deepest root wins)."""
+    p = path.resolve()
+    hits = [(r, md) for r, md in global_sets if r == p or r in p.parents]
+    hits.sort(key=lambda t: len(t[0].parts))  # shallow first -> deep overrides
+    merged: Dict[str, Any] = {}
+    for _, md in hits:
+        merged.update(md)
+    return merged
 
 
 def build_metadata_list_for_dir(
@@ -292,7 +400,8 @@ def build_metadata_list_for_dir(
     provider: Callable[..., Dict[str, Any]],
     metadata_cls: Type[DocMetadata] = DocMetadata,
     extra_fields: Optional[Dict[str, ExtraFieldSpec]] = None,
-    script: Optional[Callable[..., Dict[str, Any]]] = None,
+    global_script: Optional[Callable[[Path], Any]] = None,
+    local_script: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> List[Optional[DocMetadata]]:
     """Build a metadata list aligned with ``ColPaliModel.index()``'s file ordering.
 
@@ -305,39 +414,54 @@ def build_metadata_list_for_dir(
     corresponds to the ``i``-th file visited by ``index()``.  Sub-directories
     are **not** represented in the list (``index()`` skips them).
 
+    Metadata for a file is assembled in this order (later wins)::
+
+        provider (base fields + LLM)  <  global_script  <  local_script
+
     Args:
         input_dir: Root directory whose file tree will be enumerated.
         provider: Callable ``(Path, [extra_fields=...]) -> dict`` returning a
             metadata dict compatible with ``metadata_cls``, or ``None``/empty
-            dict when no metadata is available for that file.  If it accepts an
+            dict when no metadata is available for that file (such files get
+            ``None`` and no script is run for them).  If it accepts an
             ``extra_fields`` keyword (as the providers from
-            ``ai_metadata_provider_factory`` do), the subset of fields with
-            ``method == "llm"`` is passed so the LLM can extract them.
+            ``ai_metadata_provider_factory`` do), the declared fields are
+            passed so the LLM can extract them.
         metadata_cls: Metadata model to instantiate.  When left to the default
             and ``extra_fields`` is given, a typed subclass is generated
-            automatically (see ``extra_fields_to_custom_fields``).
-        extra_fields: ``{name: spec}`` describing additional metadata.  Spec keys:
+            automatically.  Script-generated keys need no declaration:
+            ``DocMetadata`` keeps unknown keys (``extra="allow"``).
+        extra_fields: ``{name: spec}`` of the **LLM-extracted** fields only.
+            Spec keys: ``type`` (``"str" | "int" | "float" | "bool" |
+            "choice"`` or a Python type; ``"choice"`` may carry
+            ``"choices": [...]``), ``description_prompt``, ``allow_multiple``,
+            ``if_none`` (``"use default"`` | ``"raise"`` | anything else =
+            keep ``None``; ``"use default"`` is assumed when ``default`` is
+            given) and ``default``.  ``method`` is optional (``"llm"``).
+        global_script: ``global_script(input_dir) -> ...``, run **once** before
+            the files are processed.  It returns several sets of metadata,
+            each tied to a root folder; a set applies to every file under that
+            root.  Accepted return shapes::
 
-            - ``type``: ``"str" | "int" | "float" | "bool" | "choice"``
-              (or a Python type).  ``"choice"`` may carry ``"choices": [...]``.
-            - ``method``: ``"llm"`` (extracted by the provider's LLM) or
-              ``"script"`` (computed by ``script``).
-            - ``description_prompt``: hint given to the LLM (llm fields).
-            - ``allow_multiple``: value is a list.
-            - ``if_none``: ``"use default"`` | ``"raise"`` | anything else /
-              unset = keep ``None``.  If unset but ``default`` is present,
-              ``"use default"`` is assumed.
-            - ``default``: value used when ``if_none`` is ``"use default"``.
-        script: ``script(path) -> dict`` or ``script(path, metadata) -> dict``.
-            Called for every file; the returned dict is merged into the metadata
-            dict (overriding existing keys).  Required if any extra field has
-            ``method == "script"``.
+                [{"root": "affaire_12", "metadata": {"Client": "X"}}, ...]
+                {"affaire_12": {"Client": "X"}, ...}
+
+            ``root`` is absolute or relative to ``input_dir``.  When several
+            roots contain a file, the deepest one overrides the others.
+            Malformed entries are skipped with a warning; an exception in the
+            script itself propagates (it runs once, at the start).
+        local_script: ``local_script(path) -> dict`` or
+            ``local_script(path, metadata) -> dict`` (``metadata`` = the dict
+            built so far, including global values), run on every file.  The
+            returned dict is merged last.  A wrong return format or an
+            exception skips that file's scripted metadata, with a warning.
 
     Returns:
         A list with one entry per file found by recursive ``rglob``, in the
         same order used by ``ColPaliModel.index()``.  Each entry is either a
         ``metadata_cls`` instance or ``None`` when the provider returns nothing.
     """
+    input_dir = Path(input_dir)
     extra_fields = extra_fields or {}
     if extra_fields:
         validate_extra_fields(extra_fields)
@@ -346,20 +470,19 @@ def build_metadata_list_for_dir(
                 extra_fields_to_custom_fields(extra_fields)
             )
 
-    llm_specs = {k: v for k, v in extra_fields.items() if v["method"] == "llm"}
-    script_names = [k for k, v in extra_fields.items() if v["method"] == "script"]
-    if script_names and script is None:
-        raise ValueError(
-            f"Extra fields {script_names} use method='script' but no `script` was given"
-        )
-
-    pass_extra = bool(llm_specs) and _accepts_kwarg(provider, "extra_fields")
-    if llm_specs and not pass_extra:
+    pass_extra = bool(extra_fields) and _accepts_kwarg(provider, "extra_fields")
+    if extra_fields and not pass_extra:
         warnings.warn(
             "provider does not accept an `extra_fields` argument: "
-            f"LLM fields {list(llm_specs)} will fall back to their if_none policy.",
+            f"fields {list(extra_fields)} will fall back to their if_none policy.",
             stacklevel=2,
         )
+
+    # Global script: runs once, before any file is processed.
+    global_sets: List[Tuple[Path, Dict[str, Any]]] = []
+    if global_script is not None:
+        global_sets = _normalize_global_result(global_script(input_dir), input_dir)
+    used_roots: set = set()
 
     items = sorted(
         (p for p in input_dir.rglob("*") if p.is_file()),
@@ -367,17 +490,21 @@ def build_metadata_list_for_dir(
     )
     md_list: List[Optional[DocMetadata]] = []
     for p in items:
-        raw = provider(p, extra_fields=llm_specs) if pass_extra else provider(p)
+        raw = provider(p, extra_fields=extra_fields) if pass_extra else provider(p)
         if not raw:
             md_list.append(None)
             continue
         raw = dict(raw)
 
-        # scripted parameters -> concatenated to the metadata dict
-        if script is not None:
-            raw.update(_call_script(script, p, raw))
+        # 1) global metadata (folder-based), 2) local metadata (per file)
+        if global_sets:
+            raw.update(_global_metadata_for(p, global_sets))
+            pr = p.resolve()
+            used_roots.update(r for r, _ in global_sets if r == pr or r in pr.parents)
+        if local_script is not None:
+            raw.update(_call_local_script(local_script, p, raw))
 
-        # if_none policy / list coercion
+        # if_none policy / list coercion for the declared (LLM) fields
         for name, spec in extra_fields.items():
             val = raw.get(name)
             if _is_empty(val):
@@ -393,4 +520,11 @@ def build_metadata_list_for_dir(
             raw[name] = val
 
         md_list.append(metadata_cls(**raw))
+
+    unused = [str(r) for r, _ in global_sets if r not in used_roots]
+    if unused:
+        warnings.warn(
+            f"global_script: these roots matched no indexed file: {unused}",
+            stacklevel=2,
+        )
     return md_list
