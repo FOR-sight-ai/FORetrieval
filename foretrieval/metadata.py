@@ -6,9 +6,9 @@ import mimetypes
 from datetime import datetime, timezone
 
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, List, Union
+from typing import Any, Callable, Dict, Optional, List, Literal, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 import asyncio
 
 # PydanticAI – core
@@ -63,6 +63,65 @@ class AIMetadata(BaseModel):
     tags: List[str] = Field(default_factory=list)
     document_type: str
     short_description: str
+
+
+# --- Extra (user-defined) LLM fields -----------------------------------------
+_EXTRA_TYPE_MAP: Dict[str, type] = {
+    "str": str,
+    "string": str,
+    "int": int,
+    "integer": int,
+    "float": float,
+    "bool": bool,
+    "boolean": bool,
+    "choice": str,
+}
+
+
+def _extra_field_type(spec: Dict[str, Any]) -> Any:
+    t = spec.get("type", "str")
+    if isinstance(t, type):
+        base: Any = t
+    elif str(t).lower() == "choice" and spec.get("choices"):
+        base = Literal[tuple(spec["choices"])]  # type: ignore[valid-type]
+    else:
+        base = _EXTRA_TYPE_MAP.get(str(t).lower())
+        if base is None:
+            raise ValueError(f"Unknown extra-field type: {t!r}")
+    return List[base] if spec.get("allow_multiple") else base
+
+
+def _build_output_model(llm_specs: Optional[Dict[str, Dict[str, Any]]]):
+    """AIMetadata, extended with one optional field per LLM extra field."""
+    if not llm_specs:
+        return AIMetadata
+    fields: Dict[str, Any] = {}
+    for name, spec in llm_specs.items():
+        fields[name] = (
+            Optional[_extra_field_type(spec)],
+            Field(None, description=spec.get("description_prompt") or ""),
+        )
+    return create_model("AIMetadataExtra", __base__=AIMetadata, **fields)
+
+
+def _extra_fields_prompt(llm_specs: Optional[Dict[str, Dict[str, Any]]]) -> str:
+    if not llm_specs:
+        return ""
+    lines = [
+        "\n\n### EXTRA FIELDS TO EXTRACT",
+        "Also fill the following fields. Use null when the information is not "
+        "explicitly present in the document; never guess.",
+    ]
+    for name, spec in llm_specs.items():
+        desc = spec.get("description_prompt") or "(no description)"
+        extra = []
+        if spec.get("allow_multiple"):
+            extra.append("list of values allowed")
+        if spec.get("choices"):
+            extra.append(f"one of: {list(spec['choices'])}")
+        suffix = f" [{'; '.join(extra)}]" if extra else ""
+        lines.append(f"- {name}: {desc}{suffix}")
+    return "\n".join(lines)
 
 
 def _iso_utc(ts: float) -> str:
@@ -320,18 +379,25 @@ def generate_index_description(
 
 def ai_metadata_provider_factory(
     ai_cfg: Optional[Dict[str, Any]],
-) -> Callable[[Path], Dict[str, Any]]:
+) -> Callable[..., Dict[str, Any]]:
     """
-    Returns a callable(Path) -> Dict complete metadata.
+    Returns a callable(Path, extra_fields=None) -> Dict complete metadata.
     - Without ai_cfg => provider 'no-LLM' (fills only the raw fields).
     - With ai_cfg => builds a PydanticAI Agent with the right model according to the provider,
-                     instructions=AI_SYSTEM_PROMPT, output_type=AIMetadata.
+                     instructions=AI_SYSTEM_PROMPT, output_type=AIMetadata (extended on the
+                     fly with the ``extra_fields`` whose method is "llm").
+
+    ``extra_fields`` is normally passed by ``build_metadata_list_for_dir``
+    (only the LLM-driven subset).  Without an LLM, those fields are returned as
+    ``None`` so the caller's ``if_none`` policy applies.
     """
 
     # ----- Without AI: just the "raw" fields -----
     if not ai_cfg:
 
-        def _no_ai_provider(p: Path) -> Dict[str, Any]:
+        def _no_ai_provider(
+            p: Path, extra_fields: Optional[Dict[str, Dict[str, Any]]] = None
+        ) -> Dict[str, Any]:
             p = p.resolve()
             stat = p.stat()
             ext = p.suffix.lower()
@@ -352,6 +418,8 @@ def ai_metadata_provider_factory(
                 "document_type": "unknown",
                 "short_description": "",
             }
+            for name in extra_fields or {}:
+                md[name] = None
             if ext == ".pdf":
                 pdf_meta = _pdf_info(p)
                 md["page_count"] = pdf_meta.get("page_count")
@@ -369,20 +437,30 @@ def ai_metadata_provider_factory(
     # ----- With AI: builds the model & PydanticAI agent -----
     model = _build_model_from_cfg(ai_cfg)
 
-    # NB: PydanticAI canonical structure: instructions = system, output_type = Pydantic schema
-    # Adding a "tools": [] parameter to avoid any tool-calling attempt if the backend doesn't support it
-    agent = Agent(
-        model=model,
-        instructions=AI_SYSTEM_PROMPT,
-        output_type=AIMetadata,
-        model_settings={"temperature": 0, "tools": []},
-    )
+    # One agent per distinct set of extra fields (output schema differs).
+    _agents: Dict[str, Agent] = {}
 
-    def _provider(p: Path) -> Dict[str, Any]:
+    def _get_agent(llm_specs: Optional[Dict[str, Dict[str, Any]]]) -> Agent:
+        key = json.dumps(llm_specs or {}, sort_keys=True, default=str)
+        if key not in _agents:
+            # NB: PydanticAI canonical structure: instructions = system, output_type = Pydantic schema
+            # Adding a "tools": [] parameter to avoid any tool-calling attempt if the backend doesn't support it
+            _agents[key] = Agent(
+                model=model,
+                instructions=AI_SYSTEM_PROMPT,
+                output_type=_build_output_model(llm_specs),
+                model_settings={"temperature": 0, "tools": []},
+            )
+        return _agents[key]
+
+    def _provider(
+        p: Path, extra_fields: Optional[Dict[str, Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
         p = p.resolve()
         stat = p.stat()
         ext = p.suffix.lower()
         mime = _guess_mime(p)
+        llm_specs = extra_fields or {}
 
         md: Dict[str, Any] = {
             "source_path": str(p),
@@ -428,11 +506,14 @@ def ai_metadata_provider_factory(
         }
         user_prompt = (
             AI_INSTRUCTIONS
+            + _extra_fields_prompt(llm_specs)
             + "\n\n### CONTEXT (JSON)\n"
             + json.dumps(ctx, ensure_ascii=False)
             + "\n\n### OUTPUT FORMAT\n"
             + "Respond strictly with the required fields; do not invent author/title if unknown."
         )
+
+        agent = _get_agent(llm_specs)
 
         # ✅ PydanticAI canonical API: run(prompt) -> result.output (typed output_type)
         try:
@@ -442,7 +523,7 @@ def ai_metadata_provider_factory(
         except AttributeError:
             result = asyncio.run(agent.run_sync(user_prompt))  # universal fallback
 
-        ai: AIMetadata = result.output
+        ai = result.output
 
         # Field merging
         if ai.author:
@@ -453,6 +534,8 @@ def ai_metadata_provider_factory(
         md["tags"] = ai.tags or []
         md["document_type"] = ai.document_type
         md["short_description"] = ai.short_description
+        for name in llm_specs:
+            md[name] = getattr(ai, name, None)
         return md
 
     return _provider
